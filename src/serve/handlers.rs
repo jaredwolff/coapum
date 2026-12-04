@@ -401,7 +401,13 @@ pub(super) async fn handle_request<H: RouterHandle>(
             resp.message.header.set_type(MessageType::Acknowledgement);
         }
 
-        tracing::debug!("Got response: {:?}", resp.message);
+        // Not the message itself: a payload can carry secrets, such as a PSK
+        // issued to a device that is registering.
+        tracing::debug!(
+            code = %resp.message.header.get_code(),
+            payload_len = resp.message.payload.len(),
+            "Got response"
+        );
         send_response(io, resp).await;
 
         // Cache serialized response for deduplication
