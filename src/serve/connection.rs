@@ -272,6 +272,31 @@ pub(super) async fn connection_task<H: RouterHandle, C: CredentialStore>(
                 io.remote = new_addr;
             }
 
+            // Disconnect signal. Ahead of incoming packets: a peer that keeps
+            // the packet queue full must not be able to hold its session open.
+            mode = disconnect_rx.recv() => {
+                let mode = mode.unwrap_or(DisconnectMode::Hard);
+                tracing::info!(
+                    addr = %io.remote,
+                    identity = ?session.identity,
+                    ?mode,
+                    "connection.terminating"
+                );
+                if matches!(mode, DisconnectMode::Graceful) {
+                    if let Err(e) = io.dtls.close() {
+                        tracing::debug!(
+                            addr = %io.remote,
+                            error = %e,
+                            "dtls.close_notify.queue_failed"
+                        );
+                    } else {
+                        // Drain Alert record to the wire (best-effort).
+                        drain_packets(&mut io).await;
+                    }
+                }
+                break;
+            }
+
             // Incoming DTLS packet from dispatch
             packet = packet_rx.recv() => {
                 let Some(raw) = packet else {
@@ -299,30 +324,6 @@ pub(super) async fn connection_task<H: RouterHandle, C: CredentialStore>(
                 handle_notification(
                     value, &mut router, &mut io, &mut session,
                 ).await;
-            }
-
-            // Disconnect signal
-            mode = disconnect_rx.recv() => {
-                let mode = mode.unwrap_or(DisconnectMode::Hard);
-                tracing::info!(
-                    addr = %io.remote,
-                    identity = ?session.identity,
-                    ?mode,
-                    "connection.terminating"
-                );
-                if matches!(mode, DisconnectMode::Graceful) {
-                    if let Err(e) = io.dtls.close() {
-                        tracing::debug!(
-                            addr = %io.remote,
-                            error = %e,
-                            "dtls.close_notify.queue_failed"
-                        );
-                    } else {
-                        // Drain Alert record to the wire (best-effort).
-                        drain_packets(&mut io).await;
-                    }
-                }
-                break;
             }
 
             // Idle timeout

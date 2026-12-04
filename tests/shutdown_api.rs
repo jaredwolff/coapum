@@ -6,8 +6,8 @@
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use coapum::{
-    MemoryCredentialStore, ServerHandle, bind_and_spawn, client::DtlsClient,
-    config::Config as ServerConfig, credential::resolver::MapResolver,
+    CoapRequest, MemoryCredentialStore, RequestType, ServerHandle, StatusCode, bind_and_spawn,
+    client::DtlsClient, config::Config as ServerConfig, credential::resolver::MapResolver,
     observer::memory::MemObserver, router::RouterBuilder, serve,
 };
 
@@ -177,6 +177,52 @@ async fn close_graceful_against_dead_peer_returns_quickly() {
     tokio::time::timeout(Duration::from_secs(10), session.close_graceful())
         .await
         .expect("close_graceful should not hang on a silent peer");
+}
+
+/// A peer that sends faster than its requests are handled always has packets
+/// queued. It must not be able to put off being disconnected that way.
+#[tokio::test]
+async fn close_graceful_does_not_wait_for_queued_packets() {
+    const REQUESTS: u16 = 200; // Below the 256-packet connection queue.
+    const HANDLER_TIME: Duration = Duration::from_millis(20);
+
+    async fn slow() -> StatusCode {
+        tokio::time::sleep(HANDLER_TIME).await;
+        StatusCode::Valid
+    }
+    let router = RouterBuilder::new(EmptyState, MemObserver::new())
+        .post("/slow", slow)
+        .build();
+    let handle = bind_and_spawn(
+        pick_port().to_string(),
+        make_config(),
+        router,
+        make_credential_store(&["busy_peer"]),
+    )
+    .await
+    .expect("bind_and_spawn");
+
+    let mut client = connect_client(handle.local_addr(), "busy_peer")
+        .await
+        .expect("connect");
+    for id in 0..REQUESTS {
+        let mut request: CoapRequest<SocketAddr> = CoapRequest::new();
+        request.message.header.message_id = id;
+        request.set_method(RequestType::Post);
+        request.set_path("slow");
+        client
+            .send(&request.message.to_bytes().expect("encode"))
+            .await
+            .expect("send");
+    }
+    tokio::time::sleep(HANDLER_TIME * 5).await;
+
+    let session = handle.sessions().await.pop().expect("session is live");
+    // Working through the queue first would take about four seconds.
+    tokio::time::timeout(Duration::from_secs(1), session.close_graceful())
+        .await
+        .expect("close_graceful waited for the queued packets");
+    assert!(handle.sessions().await.is_empty());
 }
 
 #[tokio::test]
