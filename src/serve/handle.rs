@@ -238,20 +238,29 @@ impl SessionHandle {
         self.peer_addr
     }
 
+    async fn is_tracked(&self) -> bool {
+        self.connections
+            .lock()
+            .await
+            .get(self.id.as_str())
+            .is_some_and(|info| info.sender.same_channel(&self.disconnect_tx))
+    }
+
     /// Send a graceful close (DTLS `close_notify` Alert) and wait for the
     /// connection task to fully unwind.
     ///
-    /// Idempotent: returns immediately if the session is already gone. Uses
-    /// the standard `Notify` double-check pattern to avoid lost wakeups
-    /// between the disconnect signal and the cleanup notification.
+    /// Idempotent: returns immediately if the session is already gone or has
+    /// been superseded by a newer session with the same identity. Uses the
+    /// standard `Notify` double-check pattern to avoid lost wakeups between
+    /// the disconnect signal and the cleanup notification.
     pub async fn close_graceful(&self) {
         let _ = self.disconnect_tx.send(DisconnectMode::Graceful).await;
         loop {
-            if !self.connections.lock().await.contains_key(self.id.as_str()) {
+            if !self.is_tracked().await {
                 return;
             }
             let notified = self.cleanup_notify.notified();
-            if !self.connections.lock().await.contains_key(self.id.as_str()) {
+            if !self.is_tracked().await {
                 return;
             }
             notified.await;

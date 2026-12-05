@@ -225,6 +225,103 @@ async fn close_graceful_does_not_wait_for_queued_packets() {
     assert!(handle.sessions().await.is_empty());
 }
 
+/// If a new session with the same identity finishes its handshake while the
+/// old session is closing, `close_graceful` on the old handle must return as
+/// soon as the old task unwinds rather than waiting for the replacement.
+#[tokio::test]
+async fn close_graceful_does_not_wait_for_replacement_session() {
+    #[derive(Clone, Debug)]
+    struct Gate {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl AsRef<Gate> for Gate {
+        fn as_ref(&self) -> &Gate {
+            self
+        }
+    }
+
+    async fn hold(coapum::State(gate): coapum::State<Gate>) -> StatusCode {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+        StatusCode::Valid
+    }
+
+    let gate = Gate {
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+    };
+    let router = RouterBuilder::new(gate.clone(), MemObserver::new())
+        .post("/hold", hold)
+        .build();
+    let mut config = make_config();
+    config.min_reconnect_interval = Duration::ZERO;
+    let handle = bind_and_spawn(
+        pick_port().to_string(),
+        config,
+        router,
+        make_credential_store(&["reconnecting_peer"]),
+    )
+    .await
+    .expect("bind_and_spawn");
+
+    let mut client1 = connect_client(handle.local_addr(), "reconnecting_peer")
+        .await
+        .expect("connect first client");
+    let mut request: CoapRequest<SocketAddr> = CoapRequest::new();
+    request.message.header.message_id = 1;
+    request.set_method(RequestType::Post);
+    request.set_path("hold");
+    client1
+        .send(&request.message.to_bytes().expect("encode"))
+        .await
+        .expect("send");
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("handler entered");
+
+    let session1 = handle
+        .sessions()
+        .await
+        .pop()
+        .expect("first session is live");
+    let first_addr = session1.peer_addr();
+    let closing = tokio::spawn(async move { session1.close_graceful().await });
+
+    // Replacement session completes its handshake while session1 is still in
+    // `/hold`, overwriting the map entry for `"reconnecting_peer"`.
+    let _client2 = connect_client(handle.local_addr(), "reconnecting_peer")
+        .await
+        .expect("connect replacement client");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let sessions = handle.sessions().await;
+        if sessions.len() == 1 && sessions[0].peer_addr() != first_addr {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for replacement session to register"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    gate.release.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(1), closing)
+        .await
+        .expect("close_graceful waited for the replacement session")
+        .expect("close task panicked");
+
+    let remaining = handle.sessions().await;
+    assert_eq!(remaining.len(), 1);
+    assert_ne!(remaining[0].peer_addr(), first_addr);
+
+    handle.shutdown_token().cancel();
+    handle.close_all_graceful(Duration::ZERO).await;
+}
+
 #[tokio::test]
 async fn drained_with_timeout_does_not_panic() {
     let _ = tracing_subscriber::fmt()
