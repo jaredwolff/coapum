@@ -261,7 +261,7 @@ async fn close_graceful_does_not_wait_for_replacement_session() {
         pick_port().to_string(),
         config,
         router,
-        make_credential_store(&["reconnecting_peer"]),
+        make_credential_store(&["reconnecting_peer", "other_peer"]),
     )
     .await
     .expect("bind_and_spawn");
@@ -306,6 +306,25 @@ async fn close_graceful_does_not_wait_for_replacement_session() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+
+    // Even if an unrelated session closes (firing `cleanup_notify`),
+    // `session1.close_graceful()` must not resolve while `session1` is still
+    // running its handler.
+    let _other = connect_client(handle.local_addr(), "other_peer")
+        .await
+        .expect("connect other_peer");
+    let other_session = handle
+        .sessions()
+        .await
+        .into_iter()
+        .find(|s| s.id().as_str() == "other_peer")
+        .expect("other_peer session");
+    other_session.close_graceful().await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        !closing.is_finished(),
+        "close_graceful returned while the old session was still in its handler"
+    );
 
     gate.release.notify_one();
 

@@ -414,7 +414,11 @@ pub(super) async fn connection_task<H: RouterHandle, C: CredentialStore>(
         let _ = router.unregister_device_if_owned(id, &session.obs_tx).await;
         tracing::info!(identity = %id, addr = %io.remote, "connection.terminated");
     }
-    // Wake any SessionHandle::close_graceful or ServerHandle::drained waiters.
+    // Drop `disconnect_rx` before `cleanup_tx.send` so `SessionHandle::close_graceful`
+    // (`disconnect_tx.closed()`) resolves once cleanup is done without waiting
+    // on `cleanup_tx` backpressure.
+    drop(disconnect_rx);
+    // Wake any ServerHandle::drained waiters.
     cleanup_notify.notify_waiters();
     let _ = cleanup_tx.send((io.remote, cid)).await;
 }

@@ -121,8 +121,6 @@ impl ServerHandle {
                 id: SessionId(id.clone()),
                 peer_addr: info.source_addr,
                 disconnect_tx: info.sender.clone(),
-                cleanup_notify: self.cleanup_notify.clone(),
-                connections: self.connections.clone(),
             })
             .collect()
     }
@@ -206,16 +204,14 @@ impl Drop for ServerHandle {
 /// unwind (observer unregistration, `DeviceEvent::Disconnected`, etc.).
 ///
 /// The handle is a snapshot: if the underlying session ends before
-/// `close_graceful` is called, the call returns immediately on the first
-/// connections-map check.
+/// `close_graceful` is called, the call returns immediately because the
+/// connection task's receiver has already dropped.
 ///
 /// [`close_graceful`]: SessionHandle::close_graceful
 pub struct SessionHandle {
     pub(super) id: SessionId,
     pub(super) peer_addr: SocketAddr,
     pub(super) disconnect_tx: mpsc::Sender<DisconnectMode>,
-    pub(super) cleanup_notify: Arc<Notify>,
-    pub(super) connections: Arc<Mutex<HashMap<String, ConnectionInfo>>>,
 }
 
 impl SessionHandle {
@@ -238,32 +234,14 @@ impl SessionHandle {
         self.peer_addr
     }
 
-    async fn is_tracked(&self) -> bool {
-        self.connections
-            .lock()
-            .await
-            .get(self.id.as_str())
-            .is_some_and(|info| info.sender.same_channel(&self.disconnect_tx))
-    }
-
-    /// Send a graceful close (DTLS `close_notify` Alert) and wait for the
-    /// connection task to fully unwind.
+    /// Send a graceful close (DTLS `close_notify` Alert) and wait for this
+    /// session's connection task to finish cleanup.
     ///
-    /// Idempotent: returns immediately if the session is already gone or has
-    /// been superseded by a newer session with the same identity. Uses the
-    /// standard `Notify` double-check pattern to avoid lost wakeups between
-    /// the disconnect signal and the cleanup notification.
+    /// Idempotent: returns immediately if the task has already exited, and
+    /// waits only for its own task even if a newer session with the same
+    /// identity has superseded it in the connections map.
     pub async fn close_graceful(&self) {
-        let _ = self.disconnect_tx.send(DisconnectMode::Graceful).await;
-        loop {
-            if !self.is_tracked().await {
-                return;
-            }
-            let notified = self.cleanup_notify.notified();
-            if !self.is_tracked().await {
-                return;
-            }
-            notified.await;
-        }
+        let _ = self.disconnect_tx.try_send(DisconnectMode::Graceful);
+        self.disconnect_tx.closed().await;
     }
 }
