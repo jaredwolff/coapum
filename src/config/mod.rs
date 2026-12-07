@@ -43,10 +43,26 @@ pub struct Config {
     /// Default: 100.
     pub max_observers_per_device: usize,
 
-    /// Maximum number of concurrent connections.
+    /// Maximum number of concurrent authenticated connections.
     /// Prevents DoS attacks using many unique device identities.
     /// Default: 1000.
     pub max_connections: usize,
+
+    /// Maximum wall-clock duration allowed for a cookie-verified DTLS handshake
+    /// to complete authentication before the half-open task is terminated.
+    /// Default: 10 seconds.
+    pub handshake_timeout: Duration,
+
+    /// Maximum number of concurrent cookie-verified handshakes awaiting
+    /// completion. Tracked separately from `max_connections` so half-open
+    /// handshakes cannot starve established sessions.
+    /// Default: 512.
+    pub max_pending_handshakes: usize,
+
+    /// Maximum number of concurrent pending handshakes allowed from a single
+    /// canonical source IP address.
+    /// Default: 16.
+    pub max_pending_handshakes_per_ip: usize,
 
     /// Minimum interval between reconnection attempts from the same identity.
     /// Rapid reconnections within this window are rate-limited.
@@ -104,6 +120,7 @@ pub struct Config {
 pub enum ConfigError {
     InvalidBufferSize { size: usize, min: usize, max: usize },
     InvalidTimeout(u64),
+    InvalidHandshakeTimeout(Duration),
     InvalidCidLength(usize),
 }
 
@@ -119,6 +136,9 @@ impl std::fmt::Display for ConfigError {
             }
             ConfigError::InvalidTimeout(timeout) => {
                 write!(f, "Invalid timeout: {} (must be > 0)", timeout)
+            }
+            ConfigError::InvalidHandshakeTimeout(timeout) => {
+                write!(f, "Invalid handshake timeout: {:?} (must be > 0)", timeout)
             }
             ConfigError::InvalidCidLength(len) => {
                 write!(f, "Invalid CID length: {} (must be 1..=255)", len)
@@ -201,6 +221,25 @@ impl Config {
     /// Set the maximum number of concurrent connections.
     pub fn set_max_connections(&mut self, max: usize) {
         self.max_connections = max;
+    }
+
+    /// Set the maximum duration allowed for a cookie-verified DTLS handshake.
+    pub fn set_handshake_timeout(&mut self, timeout: Duration) -> Result<(), ConfigError> {
+        if timeout.is_zero() {
+            return Err(ConfigError::InvalidHandshakeTimeout(timeout));
+        }
+        self.handshake_timeout = timeout;
+        Ok(())
+    }
+
+    /// Set the maximum number of concurrent pending handshakes.
+    pub fn set_max_pending_handshakes(&mut self, max: usize) {
+        self.max_pending_handshakes = max;
+    }
+
+    /// Set the maximum number of concurrent pending handshakes per canonical IP.
+    pub fn set_max_pending_handshakes_per_ip(&mut self, max: usize) {
+        self.max_pending_handshakes_per_ip = max;
     }
 
     /// Set the minimum interval between reconnection attempts.
@@ -291,6 +330,9 @@ impl Default for Config {
             block_cache_expiry: Duration::from_secs(120),
             max_observers_per_device: 100,
             max_connections: 1000,
+            handshake_timeout: Duration::from_secs(10),
+            max_pending_handshakes: 512,
+            max_pending_handshakes_per_ip: 16,
             min_reconnect_interval: Duration::from_secs(5),
             max_reconnect_attempts: 10,
             max_session_lifetime: None,

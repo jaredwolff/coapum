@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dimpl::{Dtls, Output};
+use dimpl::{Dtls, Output, VerifiedClientHello};
 use tokio::{
     net::UdpSocket,
     sync::{
@@ -42,18 +42,62 @@ pub(super) struct SessionState {
     pub reliability: ReliabilityState,
 }
 
+/// RAII guard for a pending (pre-`Connected`) handshake slot.
+///
+/// Dropped as soon as `Output::Connected` succeeds or when `connection_task`
+/// exits without completing the handshake, guaranteeing both the global atomic
+/// counter and the accept loop's per-IP counter are released on every path.
+pub(super) struct HandshakePermit {
+    ip: IpAddr,
+    pending_count: Arc<AtomicUsize>,
+    release_tx: mpsc::UnboundedSender<IpAddr>,
+}
+
+impl HandshakePermit {
+    pub(super) fn new(
+        ip: IpAddr,
+        pending_count: Arc<AtomicUsize>,
+        release_tx: mpsc::UnboundedSender<IpAddr>,
+    ) -> Self {
+        Self {
+            ip,
+            pending_count,
+            release_tx,
+        }
+    }
+}
+
+impl Drop for HandshakePermit {
+    fn drop(&mut self) {
+        self.pending_count.fetch_sub(1, Ordering::Relaxed);
+        let _ = self.release_tx.send(self.ip);
+    }
+}
+
 /// Validate connection and implement rate limiting for reconnections.
 ///
-/// Returns `true` if the connection is allowed, `false` if rate-limited or blocked.
+/// Returns `true` if the connection is allowed, `false` if rate-limited,
+/// over capacity, or blocked.
 pub(super) async fn manage_connection(
     identity: &str,
     socket_addr: SocketAddr,
     tx: Sender<DisconnectMode>,
     connections: &Mutex<HashMap<String, ConnectionInfo>>,
+    max_connections: usize,
     min_reconnect_interval: Duration,
     max_reconnect_attempts: usize,
 ) -> bool {
     let mut guard = connections.lock().await;
+
+    if max_connections == 0 || (!guard.contains_key(identity) && guard.len() >= max_connections) {
+        tracing::warn!(
+            identity = %identity,
+            addr = %socket_addr,
+            limit = max_connections,
+            "connection.rejected.limit"
+        );
+        return false;
+    }
 
     if let Some(old_conn) = guard.get(identity) {
         if old_conn.established_at.elapsed() < min_reconnect_interval {
@@ -142,6 +186,7 @@ pub(super) async fn process_outputs<H: RouterHandle>(
                     io.remote,
                     disconnect_tx.clone(),
                     connections,
+                    config.max_connections,
                     config.min_reconnect_interval,
                     config.max_reconnect_attempts,
                 )
@@ -197,6 +242,8 @@ pub(super) async fn process_outputs<H: RouterHandle>(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn connection_task<H: RouterHandle, C: CredentialStore>(
     remote: SocketAddr,
+    verified: VerifiedClientHello,
+    mut handshake_permit: Option<HandshakePermit>,
     mut packet_rx: mpsc::Receiver<Vec<u8>>,
     socket: Arc<UdpSocket>,
     credential_store: C,
@@ -221,12 +268,14 @@ pub(super) async fn connection_task<H: RouterHandle, C: CredentialStore>(
     }
     let dimpl_config = Arc::new(builder.build().expect("valid DTLS config"));
 
+    let now = Instant::now();
     let mut io = DtlsIo {
-        dtls: Dtls::new_12_psk(dimpl_config, Instant::now()),
+        dtls: Dtls::new_12_psk_cookie_verified(dimpl_config, verified, now),
         out_buf: vec![0u8; 2048],
         socket,
         remote,
     };
+    let _ = io.dtls.handle_timeout(now);
 
     let (obs_tx, mut obs_rx) = channel::<ObserverValue>(10);
 
@@ -244,6 +293,11 @@ pub(super) async fn connection_task<H: RouterHandle, C: CredentialStore>(
 
     let (disconnect_tx, mut disconnect_rx) = channel::<DisconnectMode>(1);
     let timeout_duration = Duration::from_secs(config.timeout);
+
+    // One-shot wall-clock deadline for completing the DTLS handshake so a
+    // peer sending trickle packets cannot hold a pending-handshake slot open.
+    let handshake_deadline = tokio::time::sleep(config.handshake_timeout);
+    tokio::pin!(handshake_deadline);
 
     // One-shot session lifetime timer (DTLS 1.2 key wear-out mitigation).
     // Created once before the loop so it is NOT reset on activity.
@@ -317,6 +371,12 @@ pub(super) async fn connection_task<H: RouterHandle, C: CredentialStore>(
                 ).await {
                     break;
                 }
+                if session.connected {
+                    // Handshake finished: release the pending-handshake slot
+                    // immediately so established sessions only count toward
+                    // `max_connections`.
+                    handshake_permit.take();
+                }
             }
 
             // Observer notification
@@ -326,8 +386,14 @@ pub(super) async fn connection_task<H: RouterHandle, C: CredentialStore>(
                 ).await;
             }
 
-            // Idle timeout
-            () = &mut dtls_timeout => {
+            // Hard wall-clock timeout for pending handshakes
+            () = &mut handshake_deadline, if !session.connected => {
+                tracing::info!(addr = %io.remote, "connection.handshake_timeout");
+                break;
+            }
+
+            // Idle timeout for established sessions
+            () = &mut dtls_timeout, if session.connected => {
                 tracing::info!(addr = %io.remote, "connection.timeout");
                 break;
             }

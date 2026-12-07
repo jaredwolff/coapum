@@ -14,12 +14,16 @@ pub use router_handle::RouterHandle;
 
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
+};
+
+use dimpl::{
+    CookieStatus, DTLS12_HELLO_VERIFY_REQUEST_LEN, Dtls12CipherSuite, verify_dtls12_cookie,
 };
 
 use tokio::{
@@ -225,6 +229,53 @@ where
     })
 }
 
+/// Rotation interval for the listener's `[current, previous]` DTLS cookie secrets.
+///
+/// Cookies signed with `previous` remain valid for one additional interval so
+/// handshakes in flight across a rotation boundary succeed seamlessly, while any
+/// cookie older than `2 * COOKIE_SECRET_ROTATION` is strictly expired.
+const COOKIE_SECRET_ROTATION: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+struct CookieGatePskResolver;
+
+impl dimpl::PskResolver for CookieGatePskResolver {
+    fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+fn encode_peer_addr(addr: SocketAddr, buf: &mut [u8; 19]) -> &[u8] {
+    match addr {
+        SocketAddr::V4(v4) => {
+            buf[0] = 4;
+            buf[1..5].copy_from_slice(&v4.ip().octets());
+            buf[5..7].copy_from_slice(&v4.port().to_be_bytes());
+            &buf[..7]
+        }
+        SocketAddr::V6(v6) => {
+            buf[0] = 6;
+            buf[1..17].copy_from_slice(&v6.ip().octets());
+            buf[17..19].copy_from_slice(&v6.port().to_be_bytes());
+            &buf[..19]
+        }
+    }
+}
+
+fn drain_released_handshakes(
+    rx: &mut mpsc::UnboundedReceiver<IpAddr>,
+    pending_by_ip: &mut HashMap<IpAddr, usize>,
+) {
+    while let Ok(ip) = rx.try_recv() {
+        if let Some(count) = pending_by_ip.get_mut(&ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pending_by_ip.remove(&ip);
+            }
+        }
+    }
+}
+
 async fn run_accept_loop<H, C>(mut state: AcceptLoopState<H, C>) -> Result<(), Error>
 where
     H: RouterHandle,
@@ -273,11 +324,33 @@ where
     // Cleanup channel: connection tasks notify dispatch when they exit
     let (cleanup_tx, mut cleanup_rx) = mpsc::channel::<(SocketAddr, Option<Vec<u8>>)>(64);
 
+    // Pending-handshake budget (tracked separately from established sessions)
+    let pending_handshakes = Arc::new(AtomicUsize::new(0));
+    let mut pending_by_ip: HashMap<IpAddr, usize> = HashMap::new();
+    let (handshake_release_tx, mut handshake_release_rx) = mpsc::unbounded_channel::<IpAddr>();
+    let max_pending_handshakes = state.config.max_pending_handshakes;
+    let max_pending_per_ip = state.config.max_pending_handshakes_per_ip;
+
+    // Stateless DTLS 1.2 cookie gate configuration & rotating HMAC secrets
+    let cookie_dimpl_cfg = Arc::new(
+        dimpl::Config::builder()
+            .with_psk_server(None, Arc::new(CookieGatePskResolver))
+            .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
+            .build()
+            .expect("valid DTLS cookie gate config"),
+    );
+    let mut cookie_secrets: [[u8; 32]; 2] = [rand::random(), rand::random()];
+    let mut last_secret_rotation = Instant::now();
+    let mut cookie_out_buf = [0u8; DTLS12_HELLO_VERIFY_REQUEST_LEN];
+    let mut peer_ctx_buf = [0u8; 19];
+
     let mut recv_buf = vec![0u8; buffer_size];
     let cleanup_notify = state.cleanup_notify.clone();
     let mut cancelled = false;
 
     loop {
+        drain_released_handshakes(&mut handshake_release_rx, &mut pending_by_ip);
+
         // Drain completed connections
         while let Ok((addr, maybe_cid)) = cleanup_rx.try_recv() {
             addr_dispatch.remove(&addr);
@@ -390,8 +463,45 @@ where
                     // already-established sessions.
                     tracing::trace!(addr = %remote, "connection.rejected.cancelled");
                 } else {
-                    // New connection
-                    if state.active_connections.load(Ordering::Relaxed) >= max_connections {
+                    // Unknown peer address: require a valid stateless DTLS 1.2
+                    // cookie before allocating any task, channel, or CID.
+                    let elapsed = last_secret_rotation.elapsed();
+                    if elapsed >= 2 * COOKIE_SECRET_ROTATION {
+                        cookie_secrets = [rand::random(), rand::random()];
+                        last_secret_rotation = Instant::now();
+                    } else if elapsed >= COOKIE_SECRET_ROTATION {
+                        cookie_secrets[1] = cookie_secrets[0];
+                        cookie_secrets[0] = rand::random();
+                        last_secret_rotation = Instant::now();
+                    }
+
+                    let peer_ctx = encode_peer_addr(remote, &mut peer_ctx_buf);
+                    let verified = match verify_dtls12_cookie(
+                        raw,
+                        peer_ctx,
+                        &cookie_secrets,
+                        &cookie_dimpl_cfg,
+                        &mut cookie_out_buf,
+                    ) {
+                        CookieStatus::Discard => {
+                            tracing::trace!(addr = %remote, "dtls.cookie.discarded");
+                            continue;
+                        }
+                        CookieStatus::SendHelloVerifyRequest(len) => {
+                            if let Err(e) = state.socket.try_send_to(&cookie_out_buf[..len], remote)
+                            {
+                                tracing::trace!(
+                                    addr = %remote,
+                                    error = %e,
+                                    "dtls.cookie.hvr_send_skipped"
+                                );
+                            }
+                            continue;
+                        }
+                        CookieStatus::Verified(verified) => verified,
+                    };
+
+                    if max_connections == 0 {
                         tracing::warn!(
                             addr = %remote,
                             limit = max_connections,
@@ -400,7 +510,38 @@ where
                         continue;
                     }
 
+                    drain_released_handshakes(&mut handshake_release_rx, &mut pending_by_ip);
+
+                    if pending_handshakes.load(Ordering::Relaxed) >= max_pending_handshakes {
+                        tracing::warn!(
+                            addr = %remote,
+                            limit = max_pending_handshakes,
+                            "handshake.rejected.limit"
+                        );
+                        continue;
+                    }
+
+                    let canonical_ip = remote.ip().to_canonical();
+                    let ip_pending = pending_by_ip.get(&canonical_ip).copied().unwrap_or(0);
+                    if ip_pending >= max_pending_per_ip {
+                        tracing::warn!(
+                            addr = %remote,
+                            ip = %canonical_ip,
+                            limit = max_pending_per_ip,
+                            "handshake.rejected.per_ip_limit"
+                        );
+                        continue;
+                    }
+
                     tracing::debug!(addr = %remote, "connection.incoming");
+
+                    pending_handshakes.fetch_add(1, Ordering::Relaxed);
+                    *pending_by_ip.entry(canonical_ip).or_insert(0) += 1;
+                    let permit = connection::HandshakePermit::new(
+                        canonical_ip,
+                        pending_handshakes.clone(),
+                        handshake_release_tx.clone(),
+                    );
 
                     let (tx, rx) = mpsc::channel(256);
                     let _ = tx.try_send(raw.to_vec());
@@ -433,7 +574,7 @@ where
 
                     tokio::spawn(async move {
                         connection::connection_task(
-                            remote, rx, socket, store,
+                            remote, verified, Some(permit), rx, socket, store,
                             hint, cid, addr_rx,
                             router, config, connections,
                             conn_count, cleanup_tx, cleanup_notify,
