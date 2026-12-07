@@ -254,15 +254,17 @@ pub(super) async fn connection_task<H: RouterHandle, C: CredentialStore>(
     config: Config,
     connections: Arc<Mutex<HashMap<String, ConnectionInfo>>>,
     conn_count: Arc<AtomicUsize>,
-    cleanup_tx: mpsc::Sender<(SocketAddr, Option<Vec<u8>>)>,
+    cleanup_tx: mpsc::UnboundedSender<(SocketAddr, Option<Vec<u8>>)>,
     cleanup_notify: Arc<Notify>,
 ) {
     // Build per-connection resolver + dimpl config so identity capture is race-free
     let resolver = Arc::new(CapturingResolver::new(credential_store));
-    let mut builder = dimpl::Config::builder().with_psk_server(
-        psk_identity_hint.clone(),
-        resolver.clone() as Arc<dyn dimpl::PskResolver>,
-    );
+    let mut builder = dimpl::Config::builder()
+        .handshake_timeout(config.handshake_timeout)
+        .with_psk_server(
+            psk_identity_hint.clone(),
+            resolver.clone() as Arc<dyn dimpl::PskResolver>,
+        );
     if let Some(ref cid) = cid {
         builder = builder.with_connection_id(cid.clone());
     }
@@ -480,11 +482,12 @@ pub(super) async fn connection_task<H: RouterHandle, C: CredentialStore>(
         let _ = router.unregister_device_if_owned(id, &session.obs_tx).await;
         tracing::info!(identity = %id, addr = %io.remote, "connection.terminated");
     }
-    // Drop `disconnect_rx` before `cleanup_tx.send` so `SessionHandle::close_graceful`
-    // (`disconnect_tx.closed()`) resolves once cleanup is done without waiting
-    // on `cleanup_tx` backpressure.
+    // Close `packet_rx` and enqueue dispatch cleanup BEFORE dropping
+    // `disconnect_rx` so `tx.is_closed()` is already true if a peer immediately
+    // reconnects on the same `SocketAddr` right after `close_graceful` resolves.
+    drop(packet_rx);
+    let _ = cleanup_tx.send((io.remote, cid));
     drop(disconnect_rx);
     // Wake any ServerHandle::drained waiters.
     cleanup_notify.notify_waiters();
-    let _ = cleanup_tx.send((io.remote, cid)).await;
 }

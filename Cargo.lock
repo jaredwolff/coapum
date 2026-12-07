@@ -591,7 +591,7 @@ dependencies = [
 [[package]]
 name = "dimpl"
 version = "0.7.1"
-source = "git+https://github.com/circuitdojo/dimpl.git?branch=abbreviated-handshake#74c50acf01c89931ba91ef2b2b89e52f28c03f8a"
+source = "git+https://github.com/circuitdojo/dimpl.git?branch=abbreviated-handshake#e069febb43bd0c3fddd08ebdda0219f8b0fae34f"
 dependencies = [
  "aes",
  "arrayvec",

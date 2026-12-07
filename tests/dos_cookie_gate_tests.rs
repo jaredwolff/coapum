@@ -270,3 +270,169 @@ async fn pending_handshake_cap_and_timeout_preserve_established_and_reconnecting
     handle.close_all_graceful(Duration::ZERO).await;
     handle.drained().await;
 }
+
+#[tokio::test]
+async fn over_64_silent_stalled_handshakes_and_cid_churn_do_not_clobber_active_cid() {
+    // Use cid_length = Some(1) (256-value CID space) so 100 half-open handshakes
+    // are guaranteed to exercise CID collision avoidance while >64 silent timeouts
+    // verify cleanup_rx drains without UDP ingress.
+    let cfg = ServerConfig {
+        psk_identity_hint: Some(b"lion".to_vec()),
+        timeout: 30,
+        max_connections: 8,
+        max_pending_handshakes: 128,
+        max_pending_handshakes_per_ip: 128,
+        handshake_timeout: Duration::from_millis(200),
+        cid_length: Some(1),
+        ..Default::default()
+    };
+    let router = RouterBuilder::new(AppState, MemObserver::new())
+        .get("ping", ping_handler)
+        .build();
+    let handle = bind_and_spawn(
+        "127.0.0.1:0".to_string(),
+        cfg,
+        router,
+        build_store(&["dev_cid"]),
+    )
+    .await
+    .unwrap();
+    let server_addr = handle.local_addr();
+
+    // Connect a CID-capable client so its encrypted records route via cid_dispatch!
+    let mut keys = HashMap::new();
+    keys.insert("dev_cid".to_string(), PSK.to_vec());
+    let resolver = Arc::new(MapResolver::new(keys));
+    let client_cfg = dimpl::Config::builder()
+        .with_psk_client(b"dev_cid".to_vec(), resolver as Arc<dyn dimpl::PskResolver>)
+        .with_connection_id(vec![0x7A])
+        .build()
+        .unwrap();
+    let mut dev_cid = DtlsClient::connect(&server_addr.to_string(), Arc::new(client_cfg))
+        .await
+        .unwrap();
+    assert_eq!(
+        send_ping(&mut dev_cid).await,
+        MessageClass::Response(ResponseType::Content)
+    );
+
+    // Open 100 (> 64!) cookie-verified half-open handshakes and let them all time out silently.
+    let mut stalled_socks = Vec::with_capacity(100);
+    for _ in 0..100 {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut dtls, ch1) = build_raw_client_hello("unknown");
+        sock.send_to(&ch1, server_addr).await.unwrap();
+        let mut hvr = [0u8; 256];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut hvr))
+            .await
+            .unwrap()
+            .unwrap();
+        dtls.handle_packet(&hvr[..n]).unwrap();
+        let mut buf = vec![0u8; 2048];
+        let ch2 = match dtls.poll_output(&mut buf) {
+            Output::Packet(p) => p.to_vec(),
+            other => panic!("expected CH2, got {other:?}"),
+        };
+        sock.send_to(&ch2, server_addr).await.unwrap();
+        stalled_socks.push(sock);
+    }
+
+    // Wait for all 100 stalled handshakes to time out with zero incoming UDP packets.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(handle.active_session_count(), 1);
+
+    // Verify the 100th socket (past the old 64-slot cleanup_tx capacity) was cleaned
+    // out of addr_dispatch and receives an immediate HVR on a fresh CH1!
+    let last_sock = stalled_socks.pop().unwrap();
+    let mut hvr = [0u8; 256];
+    while last_sock.try_recv(&mut hvr).is_ok() {}
+    let (_, fresh_ch1) = build_raw_client_hello("dev_cid");
+    last_sock.send_to(&fresh_ch1, server_addr).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_millis(150), last_sock.recv_from(&mut hvr))
+        .await
+        .expect("timed-out task beyond 64 must not hang on cleanup_tx or blackhole same port")
+        .unwrap();
+    assert_eq!(n, 60);
+    drop(stalled_socks);
+
+    // Verify `dev_cid`'s 1-byte CID entry was NEVER overwritten or deleted by the 100 churned handshakes!
+    assert_eq!(
+        send_ping(&mut dev_cid).await,
+        MessageClass::Response(ResponseType::Content)
+    );
+
+    handle.shutdown_token().cancel();
+    handle.close_all_graceful(Duration::ZERO).await;
+    handle.drained().await;
+}
+
+#[tokio::test]
+async fn immediate_same_port_reconnect_after_close_graceful_gets_first_hvr() {
+    let cfg = ServerConfig {
+        psk_identity_hint: Some(b"lion".to_vec()),
+        timeout: 30,
+        min_reconnect_interval: Duration::ZERO,
+        ..Default::default()
+    };
+    let router = RouterBuilder::new(AppState, MemObserver::new())
+        .get("ping", ping_handler)
+        .build();
+    let handle = bind_and_spawn(
+        "127.0.0.1:0".to_string(),
+        cfg,
+        router,
+        build_store(&["dev_sameport"]),
+    )
+    .await
+    .unwrap();
+    let server_addr = handle.local_addr();
+
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    // Complete a full DTLS-PSK handshake manually over `sock` so we retain the exact local port.
+    let (mut dtls1, ch1) = build_raw_client_hello("dev_sameport");
+    sock.send_to(&ch1, server_addr).await.unwrap();
+    let mut rx_buf = [0u8; 2048];
+    let mut out_buf = [0u8; 2048];
+    loop {
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rx_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        dtls1.handle_packet(&rx_buf[..n]).unwrap();
+        let mut connected = false;
+        loop {
+            match dtls1.poll_output(&mut out_buf) {
+                Output::Packet(p) => {
+                    sock.send_to(p, server_addr).await.unwrap();
+                }
+                Output::Connected => connected = true,
+                Output::Timeout(_) => break,
+                _ => {}
+            }
+        }
+        if connected {
+            break;
+        }
+    }
+
+    let sessions = handle.sessions().await;
+    assert_eq!(sessions.len(), 1);
+    sessions.into_iter().next().unwrap().close_graceful().await;
+
+    // Drain any server close_notify packet already queued in `sock`'s kernel buffer.
+    while sock.try_recv(&mut rx_buf).is_ok() {}
+
+    // IMMEDIATELY (<1ms, well before DTLS 1s RTO) send a fresh CH1 from the SAME `sock`!
+    let (_, ch1_reconnect) = build_raw_client_hello("dev_sameport");
+    sock.send_to(&ch1_reconnect, server_addr).await.unwrap();
+
+    let (n, _) = tokio::time::timeout(Duration::from_millis(150), sock.recv_from(&mut rx_buf))
+        .await
+        .expect("same-port CH1 immediately after close_graceful must receive HVR without RTO wait")
+        .unwrap();
+    assert_eq!(n, 60);
+
+    handle.shutdown_token().cancel();
+    handle.drained().await;
+}

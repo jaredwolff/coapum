@@ -276,6 +276,26 @@ fn drain_released_handshakes(
     }
 }
 
+fn cleanup_dispatch_entry(
+    addr: SocketAddr,
+    maybe_cid: Option<Vec<u8>>,
+    addr_dispatch: &mut HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>,
+    cid_dispatch: &mut HashMap<Vec<u8>, mpsc::Sender<Vec<u8>>>,
+    cid_to_addr: &mut HashMap<Vec<u8>, SocketAddr>,
+    cid_addr_tx: &mut HashMap<Vec<u8>, watch::Sender<SocketAddr>>,
+) {
+    if addr_dispatch.get(&addr).is_some_and(|tx| tx.is_closed()) {
+        addr_dispatch.remove(&addr);
+    }
+    if let Some(cid) = maybe_cid
+        && cid_dispatch.get(&cid).is_some_and(|tx| tx.is_closed())
+    {
+        cid_dispatch.remove(&cid);
+        cid_to_addr.remove(&cid);
+        cid_addr_tx.remove(&cid);
+    }
+}
+
 async fn run_accept_loop<H, C>(mut state: AcceptLoopState<H, C>) -> Result<(), Error>
 where
     H: RouterHandle,
@@ -321,8 +341,10 @@ where
     let mut cid_to_addr: HashMap<Vec<u8>, SocketAddr> = HashMap::new();
     let mut cid_addr_tx: HashMap<Vec<u8>, watch::Sender<SocketAddr>> = HashMap::new();
 
-    // Cleanup channel: connection tasks notify dispatch when they exit
-    let (cleanup_tx, mut cleanup_rx) = mpsc::channel::<(SocketAddr, Option<Vec<u8>>)>(64);
+    // Cleanup channel: connection tasks notify dispatch when they exit.
+    // Unbounded (bounded 1:1 by spawned tasks) so tasks never block on exit
+    // even when >64 sessions time out while UDP ingress is quiet.
+    let (cleanup_tx, mut cleanup_rx) = mpsc::unbounded_channel::<(SocketAddr, Option<Vec<u8>>)>();
 
     // Pending-handshake budget (tracked separately from established sessions)
     let pending_handshakes = Arc::new(AtomicUsize::new(0));
@@ -353,12 +375,14 @@ where
 
         // Drain completed connections
         while let Ok((addr, maybe_cid)) = cleanup_rx.try_recv() {
-            addr_dispatch.remove(&addr);
-            if let Some(cid) = maybe_cid {
-                cid_dispatch.remove(&cid);
-                cid_to_addr.remove(&cid);
-                cid_addr_tx.remove(&cid);
-            }
+            cleanup_dispatch_entry(
+                addr,
+                maybe_cid,
+                &mut addr_dispatch,
+                &mut cid_dispatch,
+                &mut cid_to_addr,
+                &mut cid_addr_tx,
+            );
         }
 
         // Drain disconnect commands. try_send keeps this non-blocking while
@@ -401,6 +425,20 @@ where
                 continue;
             }
 
+            // Reclaim dispatch-map entries immediately when tasks exit while
+            // UDP ingress is idle.
+            Some((addr, maybe_cid)) = cleanup_rx.recv() => {
+                cleanup_dispatch_entry(
+                    addr,
+                    maybe_cid,
+                    &mut addr_dispatch,
+                    &mut cid_dispatch,
+                    &mut cid_to_addr,
+                    &mut cid_addr_tx,
+                );
+                continue;
+            }
+
             // Incoming UDP packet
             result = state.socket.recv_from(&mut recv_buf) => {
                 let (n, remote) = match result {
@@ -430,8 +468,22 @@ where
                     && let Some(cid) = extract_cid(raw, cid_len)
                 {
                     if let Some(tx) = cid_dispatch.get(cid) {
-                        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(raw.to_vec()) {
-                            tracing::trace!(addr = %remote, "dispatch.cid.backpressure");
+                        match tx.try_send(raw.to_vec()) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                tracing::trace!(addr = %remote, "dispatch.cid.backpressure");
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                let dead_cid = cid.to_vec();
+                                if let Some(old_addr) = cid_to_addr.remove(&dead_cid)
+                                    && addr_dispatch.get(&old_addr).is_some_and(|t| t.is_closed())
+                                {
+                                    addr_dispatch.remove(&old_addr);
+                                }
+                                cid_dispatch.remove(&dead_cid);
+                                cid_addr_tx.remove(&dead_cid);
+                                continue;
+                            }
                         }
 
                         // Address migration: update mappings if source changed
@@ -453,11 +505,26 @@ where
                 }
 
                 // Address dispatch: standard path for non-CID packets and handshakes
-                if let Some(tx) = addr_dispatch.get(&remote) {
-                    // Fast path: known connection
-                    if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(raw.to_vec()) {
-                        tracing::trace!(addr = %remote, "dispatch.addr.backpressure");
+                let dispatched_existing = if let Some(tx) = addr_dispatch.get(&remote) {
+                    match tx.try_send(raw.to_vec()) {
+                        Ok(()) => true,
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            tracing::trace!(addr = %remote, "dispatch.addr.backpressure");
+                            true
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            // Task already exited before cleanup_rx was polled;
+                            // purge stale entry and fall through to cookie gate.
+                            addr_dispatch.remove(&remote);
+                            false
+                        }
                     }
+                } else {
+                    false
+                };
+
+                if dispatched_existing {
+                    continue;
                 } else if cancelled {
                     // Drain mode: refuse new handshakes but keep serving
                     // already-established sessions.
@@ -533,6 +600,28 @@ where
                         continue;
                     }
 
+                    // Generate a unique CID before allocating state so an
+                    // unauthenticated cookie-verified handshake can never
+                    // overwrite an active session's CID entry.
+                    let cid = match cid_length {
+                        Some(len) => {
+                            let mut chosen = None;
+                            for _ in 0..16 {
+                                let candidate = generate_cid(len);
+                                if !cid_dispatch.contains_key(&candidate) {
+                                    chosen = Some(candidate);
+                                    break;
+                                }
+                            }
+                            let Some(cid) = chosen else {
+                                tracing::warn!(addr = %remote, "handshake.rejected.cid_exhausted");
+                                continue;
+                            };
+                            Some(cid)
+                        }
+                        None => None,
+                    };
+
                     tracing::debug!(addr = %remote, "connection.incoming");
 
                     pending_handshakes.fetch_add(1, Ordering::Relaxed);
@@ -547,16 +636,10 @@ where
                     let _ = tx.try_send(raw.to_vec());
                     addr_dispatch.insert(remote, tx.clone());
 
-                    // Generate CID and pre-register in dispatch tables
-                    let cid = cid_length.map(|len| {
-                        let cid = generate_cid(len);
-                        cid_dispatch.insert(cid.clone(), tx);
-                        cid_to_addr.insert(cid.clone(), remote);
-                        cid
-                    });
-
                     let (addr_tx, addr_rx) = watch::channel(remote);
                     if let Some(ref cid) = cid {
+                        cid_dispatch.insert(cid.clone(), tx);
+                        cid_to_addr.insert(cid.clone(), remote);
                         cid_addr_tx.insert(cid.clone(), addr_tx);
                     }
 
